@@ -62,9 +62,11 @@
    $env:ConnectionStrings__MealTrace = "Host=127.0.0.1;Port=$port;Database=mealtrace_demo_laptop_1;Username=mealtrace_demo_private;Password=$env:MEALTRACE_DEMO_PASSWORD;Pooling=false;SSL Mode=Disable"
    $env:Frontend__Origin = 'http://localhost:5173'
 
+   # Mặc định theo launchSettings.json sẽ lắng nghe tại http://localhost:5184
+   # (hoặc thêm --no-launch-profile và đặt $env:ASPNETCORE_URLS='http://127.0.0.1:<port>' nếu muốn chọn port riêng)
    dotnet run --project 'D:\Capstone\MealTrace-be3-fe-handoff\be\src\MealTrace.Api\MealTrace.Api.csproj'
    ```
-   - Khi khởi động ở `Development` với `Seed:Enabled=true` (mặc định trong `Program.cs`), `DevelopmentSeeder.SeedAsync` sẽ tạo 4 role/tài khoản demo cơ bản (`ADMIN`, `TEACHER`, `KITCHEN_STAFF`, `PARENT`) và 1 lớp phụ `Lớp demo` (không ghi đè `Demo A`, `Demo B` hay dữ liệu serving của `golden.sql`).
+   - Khi khởi động ở `Development` với `Seed:Enabled=true` (mặc định trong `Program.cs`), nếu DB mới restore chưa có tài khoản (`AspNetUsers = 0`), `DevelopmentSeeder.SeedAsync` sẽ tự tạo 4 role/tài khoản demo cơ bản (`ADMIN`, `TEACHER`, `KITCHEN_STAFF`, `PARENT`) và 1 lớp phụ `Lớp demo` (không ghi đè `Demo A`, `Demo B` hay dữ liệu serving của `golden.sql`). Nếu tài khoản đã tồn tại và đăng nhập được, không chạy lại seed hay reset mật khẩu.
    - OpenAPI/Swagger sẵn có tại `/swagger` và `/swagger/v1/swagger.json`.
 
 ---
@@ -104,7 +106,9 @@ Tất cả GUID và ngày dưới đây được trích trực tiếp từ `acce
 ## 5. Các bước để FE kiểm thử luồng WF-06 hiện có
 
 1. **Đăng nhập ADMIN:** `POST /api/auth/login` → lưu Bearer JWT, gắn vào header `Authorization: Bearer <token>`.
-2. **Kiểm tra danh sách trống ban đầu:** `GET /api/admin/reports?page=1&pageSize=20` → trả `items: []`, `total: 0`.
+2. **Kiểm tra danh sách (`GET /api/admin/reports`) — LƯU Ý BLOCKER TRÊN PR #23 (`3ab8b66`):**
+   - Trên PostgreSQL ở PR #23 (`3ab8b66`), gọi `GET /api/admin/reports?page=1&pageSize=20` mà **bỏ trống** bất kỳ filter nào trong `periodStart`, `periodEnd`, `classId` hiện bị lỗi **HTTP 500** (`42P18: could not determine data type of parameter $1`).
+   - **Tạm thời cho FE đến khi BE3 vá lỗi:** truyền đủ cả `periodStart`, `periodEnd` và `classId` (ví dụ `GET /api/admin/reports?periodStart=2026-11-01&periodEnd=2026-11-30&classId=00000000-0000-0000-0000-000000000101&page=1&pageSize=20`).
 3. **Preview & Tạo Draft đầy đủ (`Demo A`):**
    - `POST /api/report-drafts/preview` với `periodStart: "2026-11-01"`, `periodEnd: "2026-11-30"`, `classIds: ["00000000-0000-0000-0000-000000000101"]`, `mealTypes: ["Lunch"]`.
    - `POST /api/admin/reports/drafts` với payload trên + `clientRequestId` (GUID mới). Lưu `id`, `version`, `inputsHash`, `payloadHash`.
@@ -113,9 +117,10 @@ Tất cả GUID và ngày dưới đây được trích trực tiếp từ `acce
    - `POST /api/admin/reports/drafts` với `classIds: ["00000000-0000-0000-0000-000000000102"]`, `clientRequestId` mới → kiểm tra hiển thị `completenessStatus: "INCOMPLETE"` và issue `NO_APPLICABLE_MEALS`.
 5. **Mở lại báo cáo sau phiên khác (Discovery):**
    - `GET /api/admin/reports?periodStart=2026-11-01&periodEnd=2026-11-30&classId=00000000-0000-0000-0000-000000000101&state=DRAFT` → lấy `items[].id` rồi gọi `GET /api/admin/reports/{id}`.
-6. **Review (Reject → Approve):**
-   - (Tùy chọn) `POST /api/admin/reports/{id}/reject` với `expectedVersion`, `inputsHash`, `reason` → trạng thái chuyển `REJECTED`.
-   - `POST /api/admin/reports/{id}/approve` với `expectedVersion`, `inputsHash`, `reason` → lưu `approvedHash`.
+6. **Review (Reject → Revise → Approve — ĐÚNG TRẠNG THÁI BACKEND):**
+   - **Không thể Approve trực tiếp bản đã Reject:** sau khi gọi `POST /api/admin/reports/{id}/reject` (200, `state: "REJECTED"`), nếu gọi `POST /api/admin/reports/{id}/approve` trên cùng version sẽ trả **`409 DRAFT_REJECTED`**.
+   - **Bắt buộc thay đổi dữ liệu upstream trước khi Revise:** gọi `POST /api/admin/reports/{id}/revisions` khi dữ liệu đầu vào chưa đổi sẽ trả **`409 UNCHANGED_INPUTS`**. Muốn đi đủ chuỗi `Reject → Revise (v2, DRAFT) → Approve (v2)` trên cùng 1 báo cáo, phải cập nhật dữ liệu serving/source/settlement/nutrient của kỳ đó trong DB private rồi mới gọi `/revisions` và `/approve` với `expectedVersion: 2` + `inputsHash` mới.
+   - **Cách kiểm thử nhanh trên Golden DB không cần sửa dữ liệu nguồn:** dùng draft `Demo B` (hoặc tạo một draft riêng khác) để test `POST .../reject` (200) + xác nhận `POST .../approve` bị `409 DRAFT_REJECTED`; còn trên draft `Demo A` (đang ở `DRAFT`), gọi thẳng `POST /api/admin/reports/{id}/approve` với `expectedVersion: 1`, `inputsHash`, `reason` → lưu `approvedHash`.
 7. **Đọc bản đóng băng (`As-Approved`) và Truy xuất nguồn (`Trace`):**
    - `GET /api/admin/reports/{id}?view=as-approved` (ADMIN — đủ metadata đóng băng & payload).
    - `GET /api/reports/{id}/trace` (xem chuỗi serving → ingredient use → `...0117` (600 g, Supplier A) + `...0131` (400 g, Supplier B)).
@@ -184,24 +189,24 @@ Tất cả GUID và ngày dưới đây được trích trực tiếp từ `acce
 
 ---
 
-## 9. Tổng hợp trạng thái: READY / PARTIAL / MISSING / UNVERIFIED
+## 9. Tổng hợp trạng thái: READY / VERIFIED / FAILED / MISSING / UNVERIFIED
 
-### 9.1. Kiểm kê năng lực dữ liệu (Task 1)
+### 9.1. Kiểm kê năng lực dữ liệu & xác minh runtime trên PR #23 (`3ab8b66`) + Golden DB restore
 
 | Hạng mục | Trạng thái | Căn cứ thực tế |
 | --- | --- | --- |
-| Đăng nhập & phân quyền `ADMIN` | **PARTIAL** | `golden.sql`/`golden-final.dump` không có user; có sẵn qua `DevelopmentSeeder` + `setup-dev-secrets.ps1` khi chạy API chế độ `Development`. |
+| Đăng nhập 4 tài khoản demo (`ADMIN`, `KITCHEN_STAFF`, `TEACHER`, `PARENT`) | **VERIFIED** (sau `DevelopmentSeeder`) | DB mới restore có `AspNetUsers = 0`; sau khi khởi chạy API `Development`, cả 4 role đều `POST /api/auth/login` 200 và `GET /api/auth/me` 200; `TEACHER` gọi `/api/admin/reports` bị `403`. |
 | Lớp học, ngày ăn & dữ liệu serving | **READY** | `golden.sql` + `smoke.sql` xác minh 2 lớp (`Demo A`, `Demo B`), 1 `MealDay` (`2026-11-19 Lunch`), 2 `PortionSettlements`, 2 `ServingVersions` (v1 gap 400 g, v2 đủ 1000 g). |
 | Sử dụng nguyên liệu & dinh dưỡng | **READY** | `golden.sql` có 1000 g `Synthetic egg`, 2 `IngredientVersions` (`100` và `110 kcal/100g`), `SourceRef` tách biệt phiếu nhập. |
-| Truy xuất nguồn gốc nguyên liệu | **READY** | 2 NCC (`Synthetic Supplier A/B`), 2 source entries, 1 bản hiệu chỉnh append-only (`SYN-B-19-CORRECTED`), phân bổ split-source 600 + 400 g = 1000 g. |
-| Tạo monthly draft | **READY** | `MonthlyReports` bắt đầu rỗng (`0` dòng theo `smoke.sql`), đủ dữ liệu tạo cả draft `COMPLETE` (`Demo A`) và `INCOMPLETE` (`Demo B`) qua API. |
-| Duyệt & đọc bản `As-Approved` | **PARTIAL** | Không có báo cáo duyệt sẵn trong SQL; tạo và duyệt qua API. Đã chứng minh trên `a8f4520` (`final-targeted-postgres.trx`), chưa chạy lại trên PR #23 (`3ab8b66`). |
-| Recomputed / Comparison | **PARTIAL / UNVERIFIED (trên PR #23)** | Dữ liệu có 2 `IngredientVersions` (v1→v2) và đã pass test trên `a8f4520`; tuy nhiên ca `MonthlySlice3_RecomputeFrozenExportsAndInspectorScope` và luồng theo `Location` ở HEAD PR #23 (`3ab8b66`) đang là **SKIP/UNVERIFIED**. |
-| Xuất CSV / PDF | **PARTIAL** | Tạo sau khi approve qua API; đã chứng minh trên `a8f4520` (`final-targeted-postgres.trx`), chưa chạy lại trên PR #23 (`3ab8b66`). |
-| Inspector scoped access | **MISSING** (trong seed) / **PARTIAL** (qua API) | Không có tài khoản Inspector hay scope trong `golden.sql`/`DevelopmentSeeder`; phải cấp động qua `POST /api/admin/users` và `POST /api/admin/reports/{id}/inspector-scopes`. |
+| Truy xuất nguồn gốc nguyên liệu | **READY / VERIFIED** | 2 NCC (`Synthetic Supplier A/B`), 2 source entries, hiệu chỉnh append-only (`SYN-B-19-CORRECTED`), split-source 600 + 400 g; `GET /api/reports/{id}/trace` 200 trên PR #23. |
+| Tạo monthly draft & mở lại bằng filter đầy đủ | **VERIFIED (có BLOCKER ở list không filter)** | Preview 200, Draft `Demo A` 201 (`COMPLETE`), Draft `Demo B` 201 (`INCOMPLETE`), Discovery đủ 3 filter 200 + Reopen 200. **FAILED:** `GET /api/admin/reports` thiếu filter trả **500 `42P18`** trên PostgreSQL. |
+| Reject → Revise → Approve & đọc `As-Approved` | **PARTIAL / VERIFIED (trừ Revise sau sửa nguồn)** | Reject 200 (`REJECTED`), Approve bản đã Reject trả `409 DRAFT_REJECTED`, Revise không đổi nguồn trả `409 UNCHANGED_INPUTS`, Approve `Demo A` 200 + `As-Approved` 200 khớp `approvedHash`. Luồng Revise thành công (v2) sau khi sửa upstream data vẫn **UNVERIFIED** trong smoke này. |
+| Recomputed / Comparison + `Location` follow-up | **VERIFIED** | `POST .../recomputations` (`validAt/knownAt = 2026-11-20T09:00:00Z`) trả **201**, `Location` trỏ `/api/reports/{id}?view=recomputed&artifactId=...`; `GET` theo `Location` trả **200** với `kcalApproved=1000`, `kcalRecomputed=1100`, `kcalDelta=+100`. |
+| Xuất CSV / PDF (As-Approved & Recomputed) | **VERIFIED** | Cả 4 route export đều trả **200** (`text/csv; charset=utf-8` và `application/pdf` bắt đầu bằng `%PDF-`) trên PR #23 + Golden DB restore. |
+| Inspector scoped access | **MISSING** (trong seed) / **UNVERIFIED** (trên PR #23) | Không có tài khoản Inspector/scope trong `golden.sql`/`DevelopmentSeeder`; không tạo Inspector trong smoke này (cần cấp động qua API ADMIN nếu test). |
 
 ### 9.2. Tương thích schema & chạy thực tế (Task 2)
 
-- **Tương thích schema 30 migrations với PR #19 (`51212c4`) và PR #23 (`3ab8b66`):** **READY (đã xác minh bằng `git diff`)** — giữa `a8f4520` (base của Golden DB) và `3ab8b66` có **0 thay đổi migration** và **0 thay đổi schema/entity**.
-- **Tích hợp runtime đầu-cuối của binary PR #23 (`3ab8b66`) trực tiếp trên bản restore `golden-final.dump`:** **UNVERIFIED** — lượt handoff này chỉ lập tài liệu (không chạy restore rehearsal hay chạy lại test suite); ca `MonthlySlice3_RecomputeFrozenExportsAndInspectorScope` trên PR #23 vẫn **SKIP/UNVERIFIED**.
+- **Tương thích schema 30 migrations với PR #19 (`51212c4`) và PR #23 (`3ab8b66`):** **VERIFIED** — `git diff a8f4520..3ab8b66` có **0 thay đổi migration/schema**, và PR #23 API khởi chạy trên `golden-final.dump` xác nhận `No migrations were applied. The database is already up to date`.
+- **Smoke đầu-cuối PR #23 (`3ab8b66`) trên bản restore `golden-final.dump`:** **PARTIAL PASS / 1 BLOCKER** — Auth 4 role, Preview, Draft, Reject/409 guards, Discovery (đủ filter), Approve, As-Approved, Trace, Recompute + `Location` follow-up (+100 kcal), và CSV/PDF đều **PASS**; duy nhất `GET /api/admin/reports` không truyền đủ filter bị **HTTP 500 (`42P18`)** trên PostgreSQL.
 - **Trạng thái BM04:** Toàn bộ 30 ca trong `acceptance-kit/BM04-matrix.csv` giữ nguyên **NOT_RUN**; chưa phải release pass.
